@@ -1,0 +1,425 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Today's Catch</title>
+<style>
+  html, body { margin: 0; background: #fafafa; overflow-x: hidden; }
+
+  #stage-wrapper { position: relative; width: 100%; }
+
+  #stage {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 1920px;
+    height: 3240px;
+    transform-origin: top left;
+  }
+
+  #stage canvas,
+  #stage img,
+  #stage .click-zone {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 1920px;
+    height: 3240px;
+  }
+
+  #sketch-holder canvas { z-index: 0; }
+  #stage img.bg-layer {
+    display: block;
+    transition: opacity 0.6s ease;
+  }
+  #layer-grab { z-index: 1; }
+  #layer-drop { z-index: 2; }
+
+  /* default state: grab is visible, drop is hidden */
+  #layer-drop { opacity: 0; }
+
+  /* the trash layer sits above both backgrounds. pointer-events:none
+     so it never blocks the hand click-zone underneath it */
+  #trash-layer {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 1920px;
+    height: 3240px;
+    pointer-events: none;
+    z-index: 3;
+  }
+  #trash-layer img {
+    position: absolute;
+    display: block;
+  }
+
+  .click-zone { z-index: 4; }
+
+  /* click zone is now sized to the hand illustration itself, not the
+     whole top strip. adjust these 4 numbers if you move/resize the hand
+     in your artwork later. */
+  .click-zone {
+    top: 197px;
+    left: 1044px;
+    width: 673px;
+    height: 371px;
+    cursor: pointer;
+    /* uncomment to see the hit area while testing, comment out before shipping */
+    /* outline: 2px dashed red; */
+  }
+</style>
+</head>
+<body>
+
+<div id="stage-wrapper">
+  <div id="stage">
+    <!-- layer 0: animated background, always visible -->
+    <div id="sketch-holder"></div>
+
+    <!-- layer 1: default state -->
+    <img id="layer-grab" class="bg-layer" src="images/background_grab.png" alt="">
+
+    <!-- layer 2: appears after clicking the hand, and stays -->
+    <img id="layer-drop" class="bg-layer" src="images/background_drop.png" alt="">
+
+    <!-- randomly placed trash, added by the script below -->
+    <div id="trash-layer"></div>
+
+    <!-- invisible clickable rectangle, positioned over the hand only -->
+    <div class="click-zone" id="click-zone"></div>
+    
+  </div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.9.4/p5.min.js"></script>
+<script>
+// ---------------------------------------------------------------
+// Scale the whole 1920x3240 stage to fit the browser width
+// ---------------------------------------------------------------
+const DESIGN_W = 1920;
+const DESIGN_H = 3240;
+const stage = document.getElementById('stage');
+const stageWrapper = document.getElementById('stage-wrapper');
+
+function resizeStage() {
+  const scale = window.innerWidth / DESIGN_W;
+  stage.style.transform = `scale(${scale})`;
+  stageWrapper.style.height = (DESIGN_H * scale) + 'px';
+}
+window.addEventListener('resize', resizeStage);
+resizeStage();
+
+// ---------------------------------------------------------------
+// Click the hand -> switch layers, ONE WAY ONLY (no switching back)
+// ---------------------------------------------------------------
+const layerGrab = document.getElementById('layer-grab');
+const layerDrop = document.getElementById('layer-drop');
+const clickZone = document.getElementById('click-zone');
+
+let switched = false;
+clickZone.addEventListener('click', () => {
+  if (switched) return;          // ignore all clicks after the first switch
+  switched = true;
+  layerGrab.style.opacity = 0;
+  layerDrop.style.opacity = 1;
+  clickZone.style.pointerEvents = 'none'; // the hot area is now inert
+  placeTrash();                  // trash only ever appears now, once, and stays
+});
+
+// ---------------------------------------------------------------
+// p5 contour sketch (background layer)
+// ---------------------------------------------------------------
+const cellSize = 10;
+const noiseScale = 0.0015;
+const levels = 55;
+const speed = 0.0006;
+const zSpeed = 1;
+const lineWeight = 2; // <- thicker contour lines (was 1)
+
+const palette = [
+  "#E3F2FD", "#BBDEFB", "#90CAF9", "#64B5F6", "#42A5F5",
+  "#2196F3", "#1E88E5", "#1976D2", "#1565C0", "#0D47A1"
+];
+
+let cols, rows, grid;
+let dirX, dirY;
+let cellColors;
+
+new p5(function (p) {
+
+  p.setup = function () {
+    const cnv = p.createCanvas(DESIGN_W, DESIGN_H);
+    cnv.parent('sketch-holder');
+
+    p.pixelDensity(1);
+    p.frameRate(30);
+    p.noiseDetail(4, 0.5);
+
+    cols = Math.floor(DESIGN_W / cellSize) + 1;
+    rows = Math.floor(DESIGN_H / cellSize) + 1;
+
+    const angle = p.random(p.TWO_PI);
+    dirX = p.cos(angle);
+    dirY = p.sin(angle);
+
+    cellColors = new Array(cols);
+    for (let x = 0; x < cols; x++) {
+      cellColors[x] = new Array(rows);
+      for (let y = 0; y < rows; y++) {
+        const px = x * cellSize;
+        const py = y * cellSize;
+        const nx = Math.min(px, DESIGN_W - px) / (DESIGN_W / 2);
+        const ny = Math.min(py, DESIGN_H - py) / (DESIGN_H / 2);
+        const t = Math.min(nx, ny);
+        cellColors[x][y] = getGradientColor(p, t);
+      }
+    }
+
+    p.noFill();
+    p.strokeWeight(lineWeight);
+  };
+
+  p.draw = function () {
+    p.background(255);
+    const t = p.frameCount * speed;
+    buildGrid(p, t);
+    marchAllLevels(p);
+  };
+
+  p.keyPressed = function () {
+    if (p.key === 's' || p.key === 'S') {
+      p.saveCanvas('contour-art', 'png');
+    }
+  };
+});
+
+function buildGrid(p, t) {
+  grid = new Array(cols);
+  for (let x = 0; x < cols; x++) {
+    grid[x] = new Array(rows);
+    for (let y = 0; y < rows; y++) {
+      grid[x][y] = p.noise(
+        x * noiseScale * cellSize + dirX * t,
+        y * noiseScale * cellSize + dirY * t,
+        t * zSpeed
+      );
+    }
+  }
+}
+
+function marchAllLevels(p) {
+  for (let x = 0; x < cols - 1; x++) {
+    for (let y = 0; y < rows - 1; y++) {
+      const tl = grid[x][y];
+      const tr = grid[x + 1][y];
+      const br = grid[x + 1][y + 1];
+      const bl = grid[x][y + 1];
+
+      const cellMin = Math.min(tl, tr, br, bl);
+      const cellMax = Math.max(tl, tr, br, bl);
+
+      p.stroke(cellColors[x][y]);
+
+      const x0 = x * cellSize, x1 = (x + 1) * cellSize;
+      const y0 = y * cellSize, y1 = (y + 1) * cellSize;
+
+      for (let l = 0; l < levels; l++) {
+        const level = l / levels;
+        if (level < cellMin || level > cellMax) continue;
+
+        let idx = 0;
+        if (tl > level) idx |= 8;
+        if (tr > level) idx |= 4;
+        if (br > level) idx |= 2;
+        if (bl > level) idx |= 1;
+        if (idx === 0 || idx === 15) continue;
+
+        const Tx = p.lerp(x0, x1, edgeT(level, tl, tr)), Ty = y0;
+        const Rx = x1, Ry = p.lerp(y0, y1, edgeT(level, tr, br));
+        const Bx = p.lerp(x0, x1, edgeT(level, bl, br)), By = y1;
+        const Lx = x0, Ly = p.lerp(y0, y1, edgeT(level, tl, bl));
+
+        switch (idx) {
+          case 1:  p.line(Lx, Ly, Bx, By); break;
+          case 2:  p.line(Bx, By, Rx, Ry); break;
+          case 3:  p.line(Lx, Ly, Rx, Ry); break;
+          case 4:  p.line(Tx, Ty, Rx, Ry); break;
+          case 5:  p.line(Tx, Ty, Lx, Ly); p.line(Bx, By, Rx, Ry); break;
+          case 6:  p.line(Tx, Ty, Bx, By); break;
+          case 7:  p.line(Tx, Ty, Lx, Ly); break;
+          case 8:  p.line(Tx, Ty, Lx, Ly); break;
+          case 9:  p.line(Tx, Ty, Bx, By); break;
+          case 10: p.line(Tx, Ty, Rx, Ry); p.line(Lx, Ly, Bx, By); break;
+          case 11: p.line(Tx, Ty, Rx, Ry); break;
+          case 12: p.line(Lx, Ly, Rx, Ry); break;
+          case 13: p.line(Bx, By, Rx, Ry); break;
+          case 14: p.line(Lx, Ly, Bx, By); break;
+        }
+      }
+    }
+  }
+}
+
+function edgeT(level, v1, v2) {
+  if (Math.abs(v2 - v1) < 0.00001) return 0.5;
+  return Math.min(1, Math.max(0, (level - v1) / (v2 - v1)));
+}
+
+function getGradientColor(p, t) {
+  t = Math.min(1, Math.max(0, t));
+  const n = palette.length - 1;
+  const scaled = t * n;
+  const i = Math.floor(scaled);
+  const amt = scaled - i;
+  const c1 = p.color(palette[i]);
+  const c2 = p.color(palette[Math.min(i + 1, n)]);
+  return p.lerpColor(c1, c2, amt);
+}
+
+// ---------------------------------------------------------------
+// Randomized trash placement
+//
+// NOTE: this reads pixel data off a canvas (getImageData) to figure out
+// where the illustration artwork is, so the two PNGs can be avoided.
+// Browsers block that when a page is opened directly as a file (file://).
+// You MUST view this page through a local server for the trash to
+// appear — in VS Code, install the "Live Server" extension, then
+// right-click index.html -> "Open with Live Server". Opening the file
+// by double-clicking it will not run this part.
+// ---------------------------------------------------------------
+const TRASH_COUNT   = 27;   // trash_01.png ... trash_27.png
+const EDGE_MARGIN   = 40;   // keep this far from the canvas edges
+const TOP_START     = 485;  // never place anything above this y
+const ITEM_PADDING  = 20;   // gap kept from artwork + from other trash
+const MIN_SIZE      = 200;   // smallest trash width, in px
+const MAX_SIZE      = 580;  // largest trash width, in px
+const MASK_SCALE    = 0.25; // resolution used for collision checking (perf)
+const MAX_ATTEMPTS  = 400;  // random tries per item before giving up
+
+function loadImage(src) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('failed to load ' + src));
+    img.src = src;
+  });
+}
+
+function buildOccupancyMask(images, scale) {
+  const w = Math.round(DESIGN_W * scale);
+  const h = Math.round(DESIGN_H * scale);
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext('2d');
+  images.forEach(img => ctx.drawImage(img, 0, 0, w, h));
+  const data = ctx.getImageData(0, 0, w, h).data;
+  const blocked = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) {
+    blocked[i] = data[i * 4 + 3] > 10 ? 1 : 0; // alpha > 10 counts as "artwork here"
+  }
+  return { blocked, w, h, scale };
+}
+
+function areaIsBlocked(mask, x, y, w, h, padding) {
+  const x0 = Math.floor((x - padding) * mask.scale);
+  const y0 = Math.floor((y - padding) * mask.scale);
+  const x1 = Math.ceil((x + w + padding) * mask.scale);
+  const y1 = Math.ceil((y + h + padding) * mask.scale);
+  for (let my = Math.max(0, y0); my < Math.min(mask.h, y1); my++) {
+    for (let mx = Math.max(0, x0); mx < Math.min(mask.w, x1); mx++) {
+      if (mask.blocked[my * mask.w + mx]) return true;
+    }
+  }
+  return false;
+}
+
+function rectsOverlap(a, b, padding) {
+  return !(
+    a.x + a.w + padding < b.x ||
+    b.x + b.w + padding < a.x ||
+    a.y + a.h + padding < b.y ||
+    b.y + b.h + padding < a.y
+  );
+}
+
+function randRange(a, b) {
+  return a + Math.random() * (b - a);
+}
+
+async function placeTrash() {
+  console.log('[trash] starting placement...');
+
+  let bgGrab, bgDrop;
+  try {
+    [bgGrab, bgDrop] = await Promise.all([
+      loadImage('images/background_grab.png'),
+      loadImage('images/background_drop.png')
+    ]);
+  } catch (e) {
+    console.error('[trash] Could not build the mask because a background image failed to load:', e);
+    return;
+  }
+
+  // union of both layers, so trash avoids the artwork in EITHER state
+  const mask = buildOccupancyMask([bgGrab, bgDrop], MASK_SCALE);
+  const trashLayer = document.getElementById('trash-layer');
+  const placed = [];
+
+  for (let i = 1; i <= TRASH_COUNT; i++) {
+    const num = String(i).padStart(2, '0');
+    const src = `images/trash/trash_${num}.png`;
+
+    let img;
+    try {
+      img = await loadImage(src);
+    } catch (e) {
+      console.warn('[trash] Skipping missing image (check filename/path):', src);
+      continue;
+    }
+
+    const aspect = img.naturalHeight / img.naturalWidth;
+    let ok = false;
+
+    for (let attempt = 0; attempt < MAX_ATTEMPTS && !ok; attempt++) {
+      const w = randRange(MIN_SIZE, MAX_SIZE);
+      const h = w * aspect;
+      const x = randRange(EDGE_MARGIN, DESIGN_W - EDGE_MARGIN - w);
+      const y = randRange(TOP_START, DESIGN_H - EDGE_MARGIN - h);
+
+      if (areaIsBlocked(mask, x, y, w, h, ITEM_PADDING)) continue;
+      if (placed.some(r => rectsOverlap(r, { x, y, w, h }, ITEM_PADDING))) continue;
+
+      const el = document.createElement('img');
+      el.src = src;
+      el.style.left = x + 'px';
+      el.style.top = y + 'px';
+      el.style.width = w + 'px';
+      el.style.height = h + 'px';
+      trashLayer.appendChild(el);
+
+      placed.push({ x, y, w, h });
+      ok = true;
+    }
+
+    if (!ok) {
+      console.warn(
+        `[trash] Couldn't find a free spot for ${src} after ${MAX_ATTEMPTS} tries.`,
+        'Try lowering MIN_SIZE/MAX_SIZE, or ITEM_PADDING, if this happens a lot.'
+      );
+    }
+  }
+
+  console.log(`[trash] done — placed ${placed.length} of ${TRASH_COUNT} items.`);
+  if (placed.length === 0) {
+    console.error('[trash] Nothing got placed at all — this almost always means the trash_XX.png files failed to load. Check the [trash] warnings above for the exact path being requested, and confirm that path exists relative to index.html.');
+  }
+}
+
+// placeTrash() is no longer called here — it's triggered once, from inside
+// the click-zone handler above, so trash only ever shows up after the
+// switch to background_drop.
+</script>
+</body>
+</html>
